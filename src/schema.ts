@@ -29,8 +29,10 @@ export function fromGeminiSchema(schema: unknown): JsonSchema {
       else out[k] = walk(v);
     }
     if (s.nullable === true) {
-      if (typeof out.type === "string") out.type = [out.type, "null"];
+      if (typeof out.type === "string") out.type = out.type === "null" ? "null" : [out.type, "null"];
+      else if (Array.isArray(out.type) && !out.type.includes("null")) out.type = [...out.type, "null"];
       else if (Array.isArray(out.anyOf)) out.anyOf = [...out.anyOf, { type: "null" }];
+      if (Array.isArray(out.enum) && !out.enum.includes(null)) out.enum = [...out.enum, null];
     }
     if (out.format === "enum") delete out.format;
     return out;
@@ -183,16 +185,20 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
       } else if (k === "anyOf" && Array.isArray(v)) {
         const options = v.filter((x) => !(isObject(x) && x.type === "null"));
         if (options.length < v.length) nullable = true;
-        if (options.length === 1) Object.assign(out, walk(options[0], path));
-        else out.anyOf = options.map((x, i) => walk(x, `${path}|${i}`));
+        if (options.length === 1) {
+          const existing = { ...out };
+          Object.assign(out, walk(options[0], path), existing);
+        } else if (options.length > 1) {
+          out.anyOf = options.map((x, i) => walk(x, `${path}|${i}`));
+        }
       } else if (k === "enum" && Array.isArray(v)) {
         const strings = v.filter((x) => x !== null);
         if (v.includes(null)) nullable = true;
-        if (strings.every((x) => typeof x === "string")) {
+        if (strings.length > 0 && strings.every((x) => typeof x === "string")) {
           out.enum = strings;
           if (type === undefined) type = "string";
           if (type === "string") out.format = "enum";
-        } else {
+        } else if (strings.length > 0) {
           warn(`${path}: non-string enum ${JSON.stringify(v)} dropped (Gemini only supports string enums).`);
         }
       } else if (k === "format" && typeof v === "string") {
@@ -277,13 +283,18 @@ export function toStrictSchema(schema: JsonSchema, warn: Warn): JsonSchema {
 
 function makeNullable(prop: unknown): unknown {
   if (!isObject(prop)) return prop;
+  if ("const" in prop) {
+    return prop.const === null ? prop : { anyOf: [prop, { type: "null" }] };
+  }
   if (typeof prop.type === "string") {
     const out: JsonSchema = { ...prop, type: prop.type === "null" ? "null" : [prop.type, "null"] };
     if (Array.isArray(prop.enum) && !prop.enum.includes(null)) out.enum = [...prop.enum, null];
     return out;
   }
   if (Array.isArray(prop.type)) {
-    return prop.type.includes("null") ? prop : { ...prop, type: [...prop.type, "null"] };
+    const out: JsonSchema = prop.type.includes("null") ? { ...prop } : { ...prop, type: [...prop.type, "null"] };
+    if (Array.isArray(prop.enum) && !prop.enum.includes(null)) out.enum = [...prop.enum, null];
+    return out;
   }
   if (Array.isArray(prop.anyOf)) {
     return prop.anyOf.some((x) => isObject(x) && x.type === "null") ? prop : { ...prop, anyOf: [...prop.anyOf, { type: "null" }] };

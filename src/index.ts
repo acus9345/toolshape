@@ -86,16 +86,16 @@ export function detectFormat(tool: unknown): Format {
   if (tool.type === "function" && isObject(tool.function)) return "openai";
   if (tool.type === "function" && typeof tool.name === "string") return "openai-responses";
   if (Array.isArray(tool.functionDeclarations)) return "gemini";
+  if (typeof tool.type === "string" && tool.type !== "custom") {
+    throw new ToolShapeError(
+      `"${tool.type}" is a built-in tool of one provider (like web search or code execution), not a function tool, so it can't be converted.`,
+    );
+  }
   if (typeof tool.name === "string") {
     if ("input_schema" in tool) return "anthropic";
     if ("inputSchema" in tool) return "mcp";
     if ("parameters" in tool || "parametersJsonSchema" in tool || "description" in tool) return "gemini";
     if (tool.type === undefined) return "anthropic";
-  }
-  if (typeof tool.type === "string") {
-    throw new ToolShapeError(
-      `"${tool.type}" is a built-in tool of one provider (like web search or code execution), not a function tool, so it can't be converted.`,
-    );
   }
   throw new ToolShapeError(`can't tell what format this is: ${describe(tool)}. Expected an OpenAI, Anthropic, Gemini or MCP tool.`);
 }
@@ -287,10 +287,13 @@ export function convertAll<F extends Format>(input: unknown, to: F, options: Con
   const converted = toTools(input).map((tool) => {
     let name = targetName(tool.name, to, opts);
     if (used.has(name)) {
-      const base = name.slice(0, NAME_RULES[to].max - 3);
       let n = 2;
-      while (used.has(`${base}_${n}`)) n++;
-      name = `${base}_${n}`;
+      let candidate: string;
+      do {
+        const suffix = `_${n++}`;
+        candidate = `${name.slice(0, NAME_RULES[to].max - suffix.length)}${suffix}`;
+      } while (used.has(candidate));
+      name = candidate;
       opts.onWarning!(`tool "${tool.name}" was renamed to "${name}" to keep names unique.`);
     }
     used.add(name);

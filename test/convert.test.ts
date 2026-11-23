@@ -55,6 +55,8 @@ describe("detectFormat", () => {
 
   it("explains what it can't read", () => {
     assert.throws(() => detectFormat({ type: "web_search" }), /built-in tool/);
+    assert.throws(() => detectFormat({ type: "computer_20250124", name: "computer", description: "Control screen" }), /built-in tool/);
+    assert.equal(detectFormat({ type: "custom", name: "get_weather", input_schema: params }), "anthropic");
     assert.throws(() => detectFormat([]), ToolShapeError);
     assert.throws(() => detectFormat({ foo: 1 }), /can't tell what format this is/);
   });
@@ -103,6 +105,13 @@ describe("Gemini schema conversion", () => {
   it("turns nullable type arrays into nullable", () => {
     assert.deepEqual(gem({ type: ["string", "null"] }).x, { type: "string", nullable: true });
     assert.deepEqual(gem({ anyOf: [{ type: "integer" }, { type: "null" }] }).x, { type: "integer", nullable: true });
+    assert.deepEqual(gem({ description: "Outer", anyOf: [{ type: "string", description: "Inner" }, { type: "null" }] }).x, {
+      type: "string",
+      description: "Outer",
+      nullable: true,
+    });
+    assert.deepEqual(gem({ anyOf: [{ type: "null" }] }).x, { nullable: true });
+    assert.deepEqual(gem({ enum: [null] }).x, { nullable: true });
     assert.deepEqual(gem({ type: ["string", "number"] }).x, { anyOf: [{ type: "string" }, { type: "number" }] });
   });
 
@@ -159,8 +168,23 @@ describe("Gemini schema conversion", () => {
 
   it("reads Gemini schemas back to JSON Schema", () => {
     assert.deepEqual(
-      fromGeminiSchema({ type: "OBJECT", properties: { a: { type: "STRING", nullable: true }, b: { type: "ARRAY", items: { type: "INTEGER" }, minItems: "1" } }, propertyOrdering: ["a", "b"] }),
-      { type: "object", properties: { a: { type: ["string", "null"] }, b: { type: "array", items: { type: "integer" }, minItems: 1 } } },
+      fromGeminiSchema({
+        type: "OBJECT",
+        properties: {
+          a: { type: "STRING", nullable: true },
+          b: { type: "ARRAY", items: { type: "INTEGER" }, minItems: "1" },
+          unit: { type: "STRING", enum: ["c", "f"], format: "enum", nullable: true },
+        },
+        propertyOrdering: ["a", "b", "unit"],
+      }),
+      {
+        type: "object",
+        properties: {
+          a: { type: ["string", "null"] },
+          b: { type: "array", items: { type: "integer" }, minItems: 1 },
+          unit: { type: ["string", "null"], enum: ["c", "f", null] },
+        },
+      },
     );
   });
 });
@@ -196,6 +220,21 @@ describe("OpenAI strict mode", () => {
     assert.equal((schema.$defs as any).x.additionalProperties, false);
   });
 
+  it("handles optional const and multi-type enum properties in strict mode", () => {
+    const schema = toStrictSchema(
+      {
+        type: "object",
+        properties: {
+          version: { type: "string", const: "v1" },
+          choice: { type: ["string", "number"], enum: ["a", 1] },
+        },
+      },
+      () => {},
+    );
+    assert.deepEqual((schema.properties as any).version, { anyOf: [{ type: "string", const: "v1" }, { type: "null" }] });
+    assert.deepEqual((schema.properties as any).choice, { type: ["string", "number", "null"], enum: ["a", 1, null] });
+  });
+
   it("Responses tools default to strict: false", () => {
     assert.equal(toOpenAIResponses(anthropic).strict, false);
     assert.equal(toOpenAIResponses(anthropic, { strict: true }).parameters.additionalProperties, false);
@@ -228,6 +267,14 @@ describe("names and lists", () => {
     assert.equal(g.tools[0].functionDeclarations.length, 2);
     const back = convertAll(g.tools, "mcp");
     assert.equal(back.tools.length, 2);
+
+    const longBase = "a".repeat(64);
+    const many = convertAll(
+      Array.from({ length: 101 }, () => ({ name: longBase, inputSchema: params })),
+      "openai",
+    );
+    assert.ok(many.tools.every((t) => t.function.name.length <= 64));
+    assert.equal(new Set(many.tools.map((t) => t.function.name)).size, 101);
   });
 
   it("fills in missing parameters and rejects non-object ones", () => {

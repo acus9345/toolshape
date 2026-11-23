@@ -29,7 +29,7 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /** Whether a value looks like a tool call in any supported format. */
 export function isToolCall(value: unknown): boolean {
   if (!isObject(value)) return false;
-  if (value.type === "function" && isObject(value.function)) return true;
+  if (value.type === "function" && isObject(value.function) && !("parameters" in value.function)) return true;
   if (value.type === "function_call" || value.type === "tool_use") return true;
   if (isObject(value.functionCall)) return true;
   if (value.method === "tools/call" && isObject(value.params)) return true;
@@ -123,11 +123,11 @@ export function fromStrictArgs(args: Record<string, unknown>, originalSchema: Js
 function walk(value: unknown, schema: unknown): unknown {
   if (!isObject(schema)) return value;
   if (Array.isArray(value)) {
-    const items = Array.isArray(schema.items) ? undefined : schema.items;
+    const items = arrayItems(schema, value);
     return items === undefined ? value : value.map((v) => walk(v, items));
   }
   if (!isObject(value)) return value;
-  const branch = objectBranch(schema);
+  const branch = objectBranch(schema, value);
   if (!branch) return value;
   const props = isObject(branch.properties) ? branch.properties : {};
   const required = new Set(Array.isArray(branch.required) ? (branch.required as string[]) : []);
@@ -139,25 +139,330 @@ function walk(value: unknown, schema: unknown): unknown {
   return out;
 }
 
-/** The part of a schema that describes an object: itself, or the first object-like `anyOf`/`oneOf`/`allOf` branch. */
-function objectBranch(schema: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (isObject(schema.properties)) return schema;
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
-    const list = schema[key];
-    if (!Array.isArray(list)) continue;
-    for (const s of list) {
+function arrayItems(schema: Record<string, unknown>, value: unknown[]): unknown {
+  const parts: unknown[] = [];
+  if ("items" in schema && !Array.isArray(schema.items)) parts.push(schema.items);
+  if (Array.isArray(schema.allOf)) {
+    for (const s of schema.allOf) {
       if (isObject(s)) {
-        const found = objectBranch(s);
-        if (found) return found;
+        const found = arrayItems(s, value);
+        if (found !== undefined) parts.push(found);
       }
     }
+  }
+  for (const key of ["anyOf", "oneOf"] as const) {
+    const list = schema[key];
+    if (!Array.isArray(list)) continue;
+    const direct = list.filter((s) => matchesSchema(value, s, false));
+    const matched = direct.length > 0 ? direct : list.filter((s) => matchesSchema(value, s, true));
+    if (matched.length === 0) continue;
+    const branches: unknown[] = [];
+    let unrestricted = false;
+    for (const s of matched) {
+      if (s === true) {
+        unrestricted = true;
+        break;
+      }
+      if (isObject(s)) {
+        const found = arrayItems(s, value);
+        if (found === undefined || found === true) {
+          unrestricted = true;
+          break;
+        }
+        branches.push(found);
+      }
+    }
+    if (unrestricted) continue;
+    if (branches.length === 1) parts.push(branches[0]);
+    else if (branches.length > 1) parts.push({ [key]: branches });
+  }
+  if (parts.length === 0) return undefined;
+  return parts.length === 1 ? parts[0] : { allOf: parts };
+}
+
+function intersectSchemas(a: unknown, b: unknown): unknown {
+  const parts: unknown[] = [];
+  if (isObject(a) && Array.isArray(a.allOf) && Object.keys(a).length === 1) parts.push(...a.allOf);
+  else parts.push(a);
+  if (isObject(b) && Array.isArray(b.allOf) && Object.keys(b).length === 1) parts.push(...b.allOf);
+  else parts.push(b);
+  return { allOf: parts };
+}
+
+/** Merge `properties` and `required` for an object schema, including `allOf` and matching `anyOf`/`oneOf` branches. */
+function objectBranch(schema: Record<string, unknown>, value: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (isObject(schema.properties)) return schema;
+  if (Array.isArray(schema.allOf)) {
+    const mergedProps: Record<string, unknown> = {};
+    const mergedRequired: string[] = [];
+    let additionalProperties: unknown;
+    let found = false;
+    for (const s of schema.allOf) {
+      if (!isObject(s)) continue;
+      const b = objectBranch(s, value);
+      if (!b) continue;
+      found = true;
+      if (isObject(b.properties)) {
+        for (const [k, propSchema] of Object.entries(b.properties)) {
+          mergedProps[k] = k in mergedProps ? intersectSchemas(mergedProps[k], propSchema) : propSchema;
+        }
+      }
+      if (Array.isArray(b.required)) mergedRequired.push(...(b.required as string[]));
+      if (b.additionalProperties === false) additionalProperties = false;
+    }
+    if (found) {
+      return {
+        properties: mergedProps,
+        required: [...new Set(mergedRequired)],
+        ...(additionalProperties === false ? { additionalProperties: false } : {}),
+      };
+    }
+  }
+  for (const key of ["anyOf", "oneOf"]) {
+    const list = schema[key];
+    if (!Array.isArray(list)) continue;
+    const candidates: { raw: unknown; branch: Record<string, unknown> }[] = [];
+    for (const s of list) {
+      if (s === true) {
+        candidates.push({ raw: s, branch: {} });
+      } else if (isObject(s)) {
+        const b = objectBranch(s, value);
+        if (b) candidates.push({ raw: s, branch: b });
+        else if (matchesSchema(value, s, false) || matchesSchema(value, s, true)) candidates.push({ raw: s, branch: s });
+      }
+    }
+    if (candidates.length === 1) return candidates[0]?.branch;
+    if (candidates.length > 1) return pickBranch(candidates, value);
   }
   return undefined;
 }
 
+function pickBranch(
+  candidates: { raw: unknown; branch: Record<string, unknown> }[],
+  value: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  let best: Record<string, unknown> | undefined;
+  let bestDirect = false;
+  let bestScore = -1;
+  for (const { raw, branch } of candidates) {
+    const direct = matchesSchema(value, raw, false);
+    if (!direct && !matchesSchema(value, raw, true)) continue;
+    const props = isObject(branch.properties) ? branch.properties : {};
+    let score = 0;
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (!(k in value) || !isObject(propSchema)) continue;
+      if ("const" in propSchema && deepEqual(value[k], propSchema.const)) score += 10;
+      else if (Array.isArray(propSchema.enum) && propSchema.enum.some((e) => deepEqual(value[k], e))) score += 5;
+      else if (value[k] !== null || allowsNull(propSchema)) score += 1;
+    }
+    if (best === undefined || (direct && !bestDirect) || (direct === bestDirect && score > bestScore)) {
+      best = branch;
+      bestDirect = direct;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function matchesSchema(value: unknown, schema: unknown, allowOptionalNulls: boolean): boolean {
+  if (schema === false) return false;
+  if (!isObject(schema)) return true;
+  if ("const" in schema && !deepEqual(value, schema.const)) return false;
+  if (Array.isArray(schema.enum) && !(value === null && schema.nullable === true) && !schema.enum.some((e) => deepEqual(value, e))) return false;
+  if (typeof schema.type === "string") {
+    if (!(value === null && schema.nullable === true) && !matchesType(value, schema.type)) return false;
+  } else if (Array.isArray(schema.type)) {
+    if (!(value === null && schema.nullable === true) && !schema.type.some((t) => typeof t === "string" && matchesType(value, t))) return false;
+  }
+  if ("not" in schema && matchesSchema(value, schema.not, false)) return false;
+  if (Array.isArray(schema.allOf) && !schema.allOf.every((s) => matchesSchema(value, s, allowOptionalNulls))) return false;
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((s) => matchesSchema(value, s, allowOptionalNulls))) return false;
+  if (Array.isArray(schema.oneOf) && !schema.oneOf.some((s) => matchesSchema(value, s, allowOptionalNulls))) return false;
+  if ("if" in schema) {
+    if (matchesSchema(value, schema.if, allowOptionalNulls)) {
+      if ("then" in schema && !matchesSchema(value, schema.then, allowOptionalNulls)) return false;
+    } else if ("else" in schema && !matchesSchema(value, schema.else, allowOptionalNulls)) {
+      return false;
+    }
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (typeof schema.minimum === "number" && value < schema.minimum) return false;
+    if (typeof schema.maximum === "number" && value > schema.maximum) return false;
+    if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) return false;
+    if (schema.exclusiveMinimum === true && typeof schema.minimum === "number" && value <= schema.minimum) return false;
+    if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) return false;
+    if (schema.exclusiveMaximum === true && typeof schema.maximum === "number" && value >= schema.maximum) return false;
+    if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
+      const rem = Math.abs(value % schema.multipleOf);
+      if (rem > 1e-9 && Math.abs(rem - schema.multipleOf) > 1e-9) return false;
+    }
+  }
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && [...value].length < schema.minLength) return false;
+    if (typeof schema.maxLength === "number" && [...value].length > schema.maxLength) return false;
+    if (typeof schema.pattern === "string" && !matchesPattern(value, schema.pattern)) return false;
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) return false;
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return false;
+    if (schema.uniqueItems === true) {
+      for (let i = 0; i < value.length; i++) {
+        for (let j = i + 1; j < value.length; j++) {
+          if (deepEqual(value[i], value[j])) return false;
+        }
+      }
+    }
+    if (Array.isArray(schema.prefixItems)) {
+      const len = Math.min(value.length, schema.prefixItems.length);
+      for (let i = 0; i < len; i++) {
+        if (!matchesSchema(value[i], schema.prefixItems[i], allowOptionalNulls)) return false;
+      }
+    }
+    if ("items" in schema && !Array.isArray(schema.items)) {
+      const start = Array.isArray(schema.prefixItems) ? schema.prefixItems.length : 0;
+      for (let i = start; i < value.length; i++) {
+        if (!matchesSchema(value[i], schema.items, allowOptionalNulls)) return false;
+      }
+    }
+    if ("contains" in schema) {
+      let count = 0;
+      for (const v of value) {
+        if (matchesSchema(v, schema.contains, allowOptionalNulls)) count++;
+      }
+      const min = typeof schema.minContains === "number" ? schema.minContains : 1;
+      if (count < min) return false;
+      if (typeof schema.maxContains === "number" && count > schema.maxContains) return false;
+    }
+  }
+  if (isObject(value)) {
+    const required = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+    for (const req of required) {
+      if (!(req in value)) return false;
+    }
+    const props = isObject(schema.properties) ? schema.properties : {};
+    const isOmittedOptionalNull = (k: string) =>
+      allowOptionalNulls && value[k] === null && !required.has(k) && k in props && !allowsNull(props[k]);
+    const hasKey = (k: string) => k in value && !isOmittedOptionalNull(k);
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (!(k in value)) continue;
+      const v = value[k];
+      if (v === null && allowOptionalNulls && !required.has(k)) continue;
+      if (!matchesSchema(v, propSchema, allowOptionalNulls)) return false;
+    }
+    const patternProps = isObject(schema.patternProperties) ? Object.entries(schema.patternProperties) : [];
+    const matchedPatternKeys = new Set<string>();
+    if (patternProps.length > 0) {
+      for (const [k, v] of Object.entries(value)) {
+        if (isOmittedOptionalNull(k)) continue;
+        for (const [pattern, patSchema] of patternProps) {
+          if (matchesPattern(k, pattern)) {
+            matchedPatternKeys.add(k);
+            if (!matchesSchema(v, patSchema, allowOptionalNulls)) return false;
+          }
+        }
+      }
+    }
+    if (schema.additionalProperties === false) {
+      for (const k of Object.keys(value)) {
+        if (!(k in props) && !matchedPatternKeys.has(k)) return false;
+      }
+    } else if (isObject(schema.additionalProperties)) {
+      for (const [k, v] of Object.entries(value)) {
+        if (!(k in props) && !matchedPatternKeys.has(k) && !matchesSchema(v, schema.additionalProperties, allowOptionalNulls)) return false;
+      }
+    }
+    if ("propertyNames" in schema) {
+      for (const k of Object.keys(value)) {
+        if (!isOmittedOptionalNull(k) && !matchesSchema(k, schema.propertyNames, false)) return false;
+      }
+    }
+    if (isObject(schema.dependentRequired)) {
+      for (const [k, deps] of Object.entries(schema.dependentRequired)) {
+        if (!hasKey(k) || !Array.isArray(deps)) continue;
+        for (const dep of deps) {
+          if (typeof dep === "string" && !hasKey(dep)) return false;
+        }
+      }
+    }
+    if (isObject(schema.dependentSchemas)) {
+      for (const [k, depSchema] of Object.entries(schema.dependentSchemas)) {
+        if (hasKey(k) && !matchesSchema(value, depSchema, allowOptionalNulls)) return false;
+      }
+    }
+    if (isObject(schema.dependencies)) {
+      for (const [k, dep] of Object.entries(schema.dependencies)) {
+        if (!hasKey(k)) continue;
+        if (Array.isArray(dep)) {
+          for (const reqKey of dep) {
+            if (typeof reqKey === "string" && !hasKey(reqKey)) return false;
+          }
+        } else if (!matchesSchema(value, dep, allowOptionalNulls)) {
+          return false;
+        }
+      }
+    }
+    if (typeof schema.minProperties === "number" || typeof schema.maxProperties === "number") {
+      const keys = Object.keys(value).filter(hasKey);
+      if (typeof schema.minProperties === "number" && keys.length < schema.minProperties) return false;
+      if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) return false;
+    }
+  }
+  return true;
+}
+
+function matchesPattern(value: string, pattern: string): boolean {
+  try {
+    return new RegExp(pattern, "u").test(value);
+  } catch {
+    try {
+      return new RegExp(pattern).test(value);
+    } catch {
+      return true;
+    }
+  }
+}
+
+function matchesType(value: unknown, type: string): boolean {
+  switch (type) {
+    case "null":
+      return value === null;
+    case "boolean":
+      return typeof value === "boolean";
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return isObject(value);
+    default:
+      return true;
+  }
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+  if (isObject(a) && isObject(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    return keysA.length === keysB.length && keysA.every((k) => k in b && deepEqual(a[k], b[k]));
+  }
+  return false;
+}
+
 function allowsNull(schema: unknown): boolean {
   if (!isObject(schema)) return true;
-  if (schema.type === "null" || schema.nullable === true || schema.const === null) return true;
+  if (schema.nullable === true) return true;
+  if (Array.isArray(schema.allOf)) {
+    if (!schema.allOf.every(allowsNull)) return false;
+    const { allOf: _, ...rest } = schema;
+    return allowsNull(rest);
+  }
+  if (schema.type === "null" || schema.const === null) return true;
   if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
   if (Array.isArray(schema.enum) && schema.enum.includes(null)) return true;
   for (const key of ["anyOf", "oneOf"]) {
@@ -166,7 +471,7 @@ function allowsNull(schema: unknown): boolean {
   }
   // No type at all means anything goes, null included.
   return schema.type === undefined && schema.enum === undefined && schema.const === undefined && !isObject(schema.properties) &&
-    schema.anyOf === undefined && schema.oneOf === undefined && schema.allOf === undefined;
+    schema.anyOf === undefined && schema.oneOf === undefined;
 }
 
 // --- writing -------------------------------------------------------------------

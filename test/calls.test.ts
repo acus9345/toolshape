@@ -29,6 +29,7 @@ describe("readToolCall", () => {
     }
     assert.deepEqual(readToolCall({ name: "get_weather", args }), { name: "get_weather", arguments: args });
     assert.deepEqual(readToolCall({ name: "get_weather", arguments: args }), { name: "get_weather", arguments: args });
+    assert.equal(isToolCall({ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: {} } } }), false);
   });
 
   it("treats empty arguments as {} and rejects broken ones", () => {
@@ -158,6 +159,302 @@ describe("readToolCalls", () => {
     assert.deepEqual(
       fromStrictArgs({ home: { street: "Main", zip: null }, work: { street: "Dock", zip: null }, note: null, anything: null }, schema),
       { home: { street: "Main" }, work: { street: "Dock" }, note: null, anything: null },
+    );
+  });
+
+  it("fromStrictArgs handles nullable arrays, allOf objects and discriminated unions", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        tags: {
+          anyOf: [{ type: "array", items: { type: "object", properties: { name: { type: "string" }, color: { type: "string" } } } }, { type: "null" }],
+        },
+        combined: {
+          allOf: [
+            { type: "object", properties: { a: { type: "string" } }, required: ["a"] },
+            { type: "object", properties: { b: { type: "string" } } },
+          ],
+        },
+        action: {
+          anyOf: [
+            { type: "object", properties: { kind: { const: "a" }, x: { type: "string" } }, required: ["kind"] },
+            { type: "object", properties: { kind: { const: "b" }, y: { type: "string" } }, required: ["kind"] },
+          ],
+        },
+      },
+    };
+    assert.deepEqual(
+      fromStrictArgs(
+        {
+          tags: [{ name: "bug", color: null }],
+          combined: { a: "ok", b: null },
+          action: { kind: "b", y: null },
+        },
+        schema,
+      ),
+      {
+        tags: [{ name: "bug" }],
+        combined: { a: "ok" },
+        action: { kind: "b" },
+      },
+    );
+  });
+
+  it("fromStrictArgs preserves required nullable fields across array union branches", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        items: {
+          anyOf: [
+            {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { kind: { const: "a" }, x: { type: "string" } },
+                required: ["kind"],
+              },
+            },
+            {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { kind: { const: "b" }, x: { type: ["string", "null"] } },
+                required: ["kind", "x"],
+              },
+            },
+          ],
+        },
+      },
+    };
+    assert.deepEqual(fromStrictArgs({ items: [{ kind: "b", x: null }] }, schema), {
+      items: [{ kind: "b", x: null }],
+    });
+    assert.deepEqual(fromStrictArgs({ items: [{ kind: "a", x: null }] }, schema), {
+      items: [{ kind: "a" }],
+    });
+  });
+
+  it("fromStrictArgs does not pick an incompatible anyOf branch by key presence", () => {
+    const branch1 = { type: "object", properties: { x: { type: ["string", "null"] } }, required: ["x"] };
+    const branch2 = { type: "object", properties: { x: { type: "string" }, y: { type: "string" } } };
+    assert.deepEqual(fromStrictArgs({ x: null, y: "yes" }, { anyOf: [branch1, branch2] }), { x: null, y: "yes" });
+    assert.deepEqual(fromStrictArgs({ x: null, y: "yes" }, { anyOf: [branch2, branch1] }), { x: null, y: "yes" });
+  });
+
+  it("fromStrictArgs intersects overlapping allOf property schemas instead of broadening", () => {
+    const schema = {
+      allOf: [
+        { type: "object", properties: { x: { type: "string" } } },
+        { type: "object", properties: { x: { type: ["string", "null"] } } },
+      ],
+    };
+    assert.deepEqual(fromStrictArgs({ x: null }, schema), {});
+    assert.deepEqual(
+      fromStrictArgs(
+        { x: null },
+        {
+          allOf: [
+            { type: "object", properties: { x: { type: ["string", "null"] } } },
+            { type: "object", properties: { x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { x: null },
+    );
+  });
+
+  it("fromStrictArgs preserves values for unrestricted array anyOf fallbacks", () => {
+    const restricted = { type: "array", items: { type: "object", properties: { x: { type: "string" } } } };
+    assert.deepEqual(
+      fromStrictArgs({ rows: [{ x: null }] }, { type: "object", properties: { rows: { anyOf: [restricted, { type: "array" }] } } }),
+      { rows: [{ x: null }] },
+    );
+    assert.deepEqual(
+      fromStrictArgs({ rows: [{ x: null }] }, { type: "object", properties: { rows: { anyOf: [restricted, { type: "array", items: true }] } } }),
+      { rows: [{ x: null }] },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { rows: [{ x: null }] },
+        { type: "object", properties: { rows: { anyOf: [restricted, { type: "array", items: { type: "object", additionalProperties: true } }] } } },
+      ),
+      { rows: [{ x: null }] },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { rows: [{ x: null }] },
+        {
+          type: "object",
+          properties: {
+            rows: {
+              type: "array",
+              items: { anyOf: [{ type: "object", properties: { x: { type: "string" } } }, { type: "object", additionalProperties: true }] },
+            },
+          },
+        },
+      ),
+      { rows: [{ x: null }] },
+    );
+  });
+
+  it("fromStrictArgs respects minimum, pattern, minLength, maxItems and not when matching union branches", () => {
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: 1, x: null },
+        {
+          anyOf: [
+            { type: "object", properties: { n: { type: "number" }, x: { type: "string" } } },
+            { type: "object", properties: { n: { type: "number", minimum: 10 }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: 1 },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { s: "abc", x: null },
+        {
+          anyOf: [
+            { type: "object", properties: { s: { type: "string" }, x: { type: "string" } } },
+            { type: "object", properties: { s: { type: "string", pattern: "^[0-9]+$" }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { s: "abc" },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { s: "a", x: null },
+        {
+          anyOf: [
+            { type: "object", properties: { s: { type: "string" }, x: { type: "string" } } },
+            { type: "object", properties: { s: { type: "string", minLength: 5 }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { s: "a" },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { arr: [1, 2, 3], x: null },
+        {
+          anyOf: [
+            { type: "object", properties: { arr: { type: "array" }, x: { type: "string" } } },
+            { type: "object", properties: { arr: { type: "array", maxItems: 1 }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { arr: [1, 2, 3] },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: 1, x: null },
+        {
+          anyOf: [
+            { type: "object", properties: { n: { type: "number" }, x: { type: "string" } } },
+            { type: "object", properties: { n: { not: { const: 1 } }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: 1 },
+    );
+  });
+
+  it("fromStrictArgs does not treat properties without type as requiring an object", () => {
+    const schema = {
+      anyOf: [
+        { type: "object", properties: { n: { properties: { a: { type: "string" } } }, x: { type: "string" } } },
+        { type: "object", properties: { n: { const: 2 }, x: { type: ["string", "null"] } } },
+      ],
+    };
+    assert.deepEqual(fromStrictArgs({ n: 1, x: null }, schema), { n: 1 });
+  });
+
+  it("fromStrictArgs respects minContains: 0 and maxContains when matching union branches", () => {
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: [1], x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "array", contains: { const: 2 }, minContains: 0 }, x: { type: "string" } } },
+            { properties: { n: { const: [2] }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: [1] },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: [1, 1], x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "array" }, x: { type: "string" } } },
+            { properties: { n: { type: "array", contains: { const: 1 }, maxContains: 1 }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: [1, 1] },
+    );
+  });
+
+  it("fromStrictArgs respects dependentRequired, if/then/else and propertyNames when matching union branches", () => {
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: { a: 1 }, x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "object" }, x: { type: "string" } } },
+            { properties: { n: { type: "object", dependentRequired: { a: ["b"] } }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: { a: 1 } },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: { a: 1 }, x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "object" }, x: { type: "string" } } },
+            {
+              properties: {
+                n: { type: "object", if: { properties: { a: { const: 1 } } }, then: { required: ["b"] } },
+                x: { type: ["string", "null"] },
+              },
+            },
+          ],
+        },
+      ),
+      { n: { a: 1 } },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: { a: 1 }, x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "object" }, x: { type: "string" } } },
+            {
+              properties: {
+                n: { type: "object", if: { properties: { a: { const: 2 } } }, else: { required: ["b"] } },
+                x: { type: ["string", "null"] },
+              },
+            },
+          ],
+        },
+      ),
+      { n: { a: 1 } },
+    );
+    assert.deepEqual(
+      fromStrictArgs(
+        { n: { a: 1 }, x: null },
+        {
+          anyOf: [
+            { properties: { n: { type: "object" }, x: { type: "string" } } },
+            { properties: { n: { type: "object", propertyNames: { pattern: "^b" } }, x: { type: ["string", "null"] } } },
+          ],
+        },
+      ),
+      { n: { a: 1 } },
     );
   });
 });
