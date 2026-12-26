@@ -212,3 +212,36 @@ describe("toolResult", () => {
     assert.throws(() => toolResult("x", "gemini"), /needs the tool's name/);
   });
 });
+
+describe("fromStrictArgs in nested schemas", () => {
+  const strip = (value: unknown, schema: object, $defs = {}) =>
+    fromStrictArgs({ x: value }, { type: "object", properties: { x: schema }, $defs }).x;
+
+  it("uses the union branch the arguments belong to", () => {
+    const pet = {
+      anyOf: [
+        { type: "object", properties: { kind: { const: "cat" }, lives: { type: "integer" } }, required: ["kind"] },
+        { type: "object", properties: { kind: { const: "dog" }, bark: { type: "string" } }, required: ["kind"] },
+      ],
+    };
+    assert.deepEqual(strip({ kind: "dog", bark: null }, pet), { kind: "dog" });
+    assert.deepEqual(strip({ kind: "cat", lives: null }, pet), { kind: "cat" });
+  });
+
+  it("looks inside nullable lists, allOf parts and recursive definitions", () => {
+    const item = { type: "object", properties: { note: { type: "string" } } };
+    assert.deepEqual(strip([{ note: null }], { anyOf: [{ type: "array", items: item }, { type: "null" }] }), [{}]);
+    const merged = { allOf: [item, { type: "object", properties: { size: { type: "integer" } } }] };
+    assert.deepEqual(strip({ note: null, size: null }, merged), {});
+    const node = { type: "object", properties: { v: { type: "string" }, next: { $ref: "#/$defs/node" } } };
+    assert.deepEqual(strip({ v: null, next: { v: null, next: { v: "a", next: null } } }, { $ref: "#/$defs/node" }, { node }), { next: { next: { v: "a" } } });
+  });
+
+  it("drops a null that const or enum rules out, and keeps one they allow", () => {
+    assert.deepEqual(fromStrictArgs({ a: null, b: null }, { type: "object", properties: { a: { type: ["string", "null"], enum: ["c"] }, b: { enum: ["c", null] } } }), { b: null });
+  });
+
+  it("doesn't take a tool name for an Object.prototype member", () => {
+    assert.equal(readToolCall({ name: "toString", input: {} }, { renamed: {} }).name, "toString");
+  });
+});

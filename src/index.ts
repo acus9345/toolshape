@@ -229,10 +229,13 @@ const WRITERS: { [F in Format]: (t: Tool, options: ConvertOptions, name?: string
     if (t.description !== undefined) out.description = t.description;
     if (options.jsonSchema) {
       out.parametersJsonSchema = t.parameters;
-    } else if (hasProperties(t.parameters)) {
-      // Gemini rejects an OBJECT with empty properties, so tools without arguments omit `parameters`.
+    } else if (hasProperties(t.parameters) || COMBINERS.some((k) => Array.isArray(t.parameters[k]))) {
       const schemaOptions = options.upperCaseTypes === undefined ? {} : { upperCaseTypes: options.upperCaseTypes };
-      out.parameters = toGeminiSchema(t.parameters, warner(options, t.name), schemaOptions);
+      const parameters = toGeminiSchema(t.parameters, warner(options, t.name), schemaOptions);
+      // Gemini rejects an OBJECT with empty properties, so tools without arguments omit `parameters`.
+      if (hasProperties(parameters) || Array.isArray(parameters.anyOf)) out.parameters = parameters;
+    } else if (isObject(t.parameters.additionalProperties)) {
+      warner(options, t.name)("parameters: additionalProperties with a schema (a free-form map) can't be expressed for Gemini and was dropped.");
     }
     return out;
   },
@@ -332,8 +335,11 @@ function normalizeParameters(schema: unknown): JsonSchema {
   if (schema.type !== "object") {
     throw new ToolShapeError(`tool parameters must be an object schema (type: "object"), got type ${JSON.stringify(schema.type)}.`);
   }
-  return schema;
+  // OpenAI rejects an object schema without "properties", even for a tool that takes no arguments.
+  return schema.properties === undefined ? { ...schema, properties: {} } : schema;
 }
+
+const COMBINERS = ["allOf", "anyOf", "oneOf"];
 
 function hasProperties(schema: JsonSchema): boolean {
   return isObject(schema.properties) && Object.keys(schema.properties).length > 0;

@@ -31,6 +31,7 @@ export function fromGeminiSchema(schema: unknown): JsonSchema {
     if (s.nullable === true) {
       if (typeof out.type === "string") out.type = [out.type, "null"];
       else if (Array.isArray(out.anyOf)) out.anyOf = [...out.anyOf, { type: "null" }];
+      if (Array.isArray(out.enum) && !out.enum.includes(null)) out.enum = [...out.enum, null];
     }
     if (out.format === "enum") delete out.format;
     return out;
@@ -38,18 +39,73 @@ export function fromGeminiSchema(schema: unknown): JsonSchema {
   return walk(clone(schema)) as JsonSchema;
 }
 
+/** What a local `$ref` (`#`, `#/$defs/x`, `#/properties/a/anyOf/0`) points to, or `undefined`. */
+export function resolveRef(root: JsonSchema, ref: string): unknown {
+  if (ref === "#") return root;
+  if (!ref.startsWith("#/")) return undefined;
+  let node: unknown = root;
+  for (const part of ref.slice(2).split("/")) {
+    const raw = part.replace(/~1/g, "/").replace(/~0/g, "~");
+    let key = raw;
+    try {
+      // A pointer in a URI fragment is percent-encoded: `Partial<Foo>` is written `Partial%3CFoo%3E`.
+      key = decodeURIComponent(part).replace(/~1/g, "/").replace(/~0/g, "~");
+    } catch {
+      // Not percent-encoded after all.
+    }
+    if (typeof node !== "object" || node === null) return undefined;
+    const parent = node as Record<string, unknown>;
+    node = Object.hasOwn(parent, key) ? parent[key] : Object.hasOwn(parent, raw) ? parent[raw] : undefined;
+  }
+  return node;
+}
+
+/** Keywords that describe a schema without restricting it. */
+const ANNOTATIONS = new Set(["title", "description", "default", "example", "examples", "$comment", "$schema", "$id"]);
+
+/**
+ * Fold `allOf` into the schema that holds it: `properties` and `required` are combined, the schema's own keywords
+ * win over the parts' ones. `conflicts` lists keywords the parts disagree on, where only one value could be kept.
+ */
+export function mergeAllOf(schema: JsonSchema, resolve: (part: JsonSchema) => JsonSchema = (p) => p): { merged: JsonSchema; conflicts: string[] } {
+  const { allOf, ...rest } = schema;
+  const conflicts = new Set<string>();
+  const merged: JsonSchema = {};
+  const properties: JsonSchema = {};
+  const required = new Set<unknown>();
+  let hasProperties = false;
+  const add = (part: JsonSchema, own: boolean) => {
+    for (const [k, v] of Object.entries(part)) {
+      if (k === "properties" && isObject(v)) {
+        hasProperties = true;
+        Object.assign(properties, v);
+      } else if (k === "required" && Array.isArray(v)) {
+        for (const name of v) required.add(name);
+      } else {
+        if (k in merged && !ANNOTATIONS.has(k) && k !== "additionalProperties" && JSON.stringify(merged[k]) !== JSON.stringify(v)) conflicts.add(k);
+        if (own || !(k in merged)) merged[k] = v;
+      }
+    }
+  };
+  for (const p of Array.isArray(allOf) ? allOf.filter(isObject) : []) {
+    let part = resolve(p);
+    if (Array.isArray(part.allOf)) {
+      const inner = mergeAllOf(part, resolve);
+      for (const k of inner.conflicts) conflicts.add(k);
+      part = inner.merged;
+    }
+    add(part, false);
+  }
+  add(rest, true);
+  if (hasProperties) merged.properties = properties;
+  if (required.size > 0) merged.required = [...required];
+  if (merged.type === undefined && (hasProperties || required.size > 0)) merged.type = "object";
+  return { merged, conflicts: [...conflicts] };
+}
+
 /** Replace every `$ref` with the definition it points to. Recursive references stop after one level. */
 export function inlineRefs(schema: JsonSchema, warn: Warn): JsonSchema {
-  const root = schema;
-  const resolve = (ref: string): unknown => {
-    if (!ref.startsWith("#/")) return undefined;
-    let node: unknown = root;
-    for (const part of ref.slice(2).split("/")) {
-      const key = part.replace(/~1/g, "/").replace(/~0/g, "~");
-      node = isObject(node) ? node[key] : undefined;
-    }
-    return node;
-  };
+  const resolve = (ref: string): unknown => resolveRef(schema, ref);
   const walk = (s: unknown, stack: readonly string[]): unknown => {
     if (Array.isArray(s)) return s.map((x) => walk(x, stack));
     if (!isObject(s)) return s;
@@ -108,6 +164,12 @@ const GEMINI_FORMATS: Record<string, readonly string[]> = {
   integer: ["int32", "int64"],
 };
 
+/** Keywords that only apply to one type, to split `type: ["string", "array"]` into `anyOf` branches. */
+const TYPE_KEYS: Record<string, readonly string[]> = {
+  array: ["items", "minItems", "maxItems"],
+  object: ["properties", "required", "minProperties", "maxProperties", "propertyOrdering", "additionalProperties"],
+};
+
 export interface GeminiSchemaOptions {
   /** Write types as `"STRING"`, `"OBJECT"`... like the Google SDK's `Type` enum. Default `false`. */
   upperCaseTypes?: boolean;
@@ -124,25 +186,9 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
     let src: JsonSchema = { ...s };
 
     if (Array.isArray(src.allOf)) {
-      const parts = src.allOf.filter(isObject);
-      if (parts.every((p) => p.type === undefined || p.type === "object")) {
-        const merged: JsonSchema = { type: "object", properties: {}, required: [] };
-        for (const p of parts) {
-          Object.assign(merged.properties as JsonSchema, p.properties ?? {});
-          (merged.required as string[]).push(...((p.required as string[] | undefined) ?? []));
-        }
-        const { allOf: _, ...rest } = src;
-        src = {
-          ...merged,
-          ...rest,
-          properties: { ...(merged.properties as JsonSchema), ...((rest.properties as JsonSchema | undefined) ?? {}) },
-          required: [...new Set([...(merged.required as string[]), ...((rest.required as string[] | undefined) ?? [])])],
-        };
-      } else {
-        warn(`${path}: allOf with non-object parts isn't supported by Gemini; only the first part was kept.`);
-        const { allOf: _, ...rest } = src;
-        src = { ...(parts[0] ?? {}), ...rest };
-      }
+      const { merged, conflicts } = mergeAllOf(src);
+      src = merged;
+      if (conflicts.length > 0) warn(`${path}: allOf parts disagree on ${conflicts.join(", ")}; only one value was kept.`);
     }
     if (Array.isArray(src.oneOf)) {
       src.anyOf = [...((src.anyOf as unknown[] | undefined) ?? []), ...src.oneOf];
@@ -163,10 +209,18 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
       const types = type.filter((t) => t !== "null");
       nullable ||= types.length < type.length;
       if (types.length === 1) type = types[0];
-      else if (types.length > 1) {
+      else {
         type = undefined;
-        out.anyOf = types.map((t) => ({ type: typeName(String(t)) }));
-      } else type = undefined;
+        if (types.length > 1 && src.anyOf === undefined) {
+          // Keywords that only fit one of the types move into its branch: an array branch without `items` is rejected.
+          src.anyOf = types.map((t) => {
+            const branch: JsonSchema = { type: t };
+            for (const k of TYPE_KEYS[String(t)] ?? []) if (src[k] !== undefined) branch[k] = src[k];
+            return branch;
+          });
+          for (const t of types) for (const k of TYPE_KEYS[String(t)] ?? []) delete src[k];
+        }
+      }
     }
     if (type === "null") {
       nullable = true;
@@ -183,8 +237,10 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
       } else if (k === "anyOf" && Array.isArray(v)) {
         const options = v.filter((x) => !(isObject(x) && x.type === "null"));
         if (options.length < v.length) nullable = true;
-        if (options.length === 1) Object.assign(out, walk(options[0], path));
-        else out.anyOf = options.map((x, i) => walk(x, `${path}|${i}`));
+        if (options.length === 1) {
+          // The outer title and description say what this field is for, so they win over the inner type's own.
+          for (const [ik, iv] of Object.entries(walk(options[0], path))) if (!ANNOTATIONS.has(ik) || src[ik] === undefined) out[ik] = iv;
+        } else out.anyOf = options.map((x, i) => walk(x, `${path}|${i}`));
       } else if (k === "enum" && Array.isArray(v)) {
         const strings = v.filter((x) => x !== null);
         if (v.includes(null)) nullable = true;
@@ -222,7 +278,7 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
     }
     if (Array.isArray(out.required) && isObject(out.properties)) {
       const props = out.properties;
-      out.required = (out.required as string[]).filter((r) => r in props);
+      out.required = (out.required as string[]).filter((r) => Object.hasOwn(props, r));
       if ((out.required as string[]).length === 0) delete out.required;
     }
     return out;
@@ -238,16 +294,24 @@ export function toGeminiSchema(schema: JsonSchema, warn: Warn, options: GeminiSc
  * and lists all its properties as required; properties that were optional become nullable.
  */
 export function toStrictSchema(schema: JsonSchema, warn: Warn): JsonSchema {
-  const walk = (s: unknown, path: string): unknown => {
-    if (Array.isArray(s)) return s.map((x) => walk(x, path));
-    if (!isObject(s)) return s;
+  const root = clone(schema);
+  const walk = (node: unknown, path: string): unknown => {
+    if (Array.isArray(node)) return node.map((x) => walk(x, path));
+    if (!isObject(node)) return node;
+    let s = node;
+    if (Array.isArray(s.allOf)) {
+      // Strict mode has no allOf, and parts that each say `additionalProperties: false` would reject one another.
+      const { merged, conflicts } = mergeAllOf(s, refResolver(root));
+      s = merged;
+      if (conflicts.length > 0) warn(`${path}: allOf parts disagree on ${conflicts.join(", ")}; only one value was kept.`);
+    }
     const out: JsonSchema = {};
     for (const [k, v] of Object.entries(s)) {
       if (k === "properties" && isObject(v)) {
         out.properties = Object.fromEntries(Object.entries(v).map(([p, ps]) => [p, walk(ps, `${path}.${p}`)]));
       } else if (k === "$defs" || k === "definitions") {
         out[k] = isObject(v) ? Object.fromEntries(Object.entries(v).map(([d, ds]) => [d, walk(ds, `#/${k}/${d}`)])) : v;
-      } else if (k === "items" || k === "anyOf" || k === "oneOf" || k === "allOf" || k === "not" || k === "prefixItems") {
+      } else if (k === "items" || k === "anyOf" || k === "oneOf" || k === "not" || k === "prefixItems") {
         out[k] = walk(v, `${path}[]`);
       } else out[k] = v;
     }
@@ -272,18 +336,38 @@ export function toStrictSchema(schema: JsonSchema, warn: Warn): JsonSchema {
     }
     return out;
   };
-  return walk(clone(schema), "parameters") as JsonSchema;
+  return walk(root, "parameters") as JsonSchema;
+}
+
+/** Follows `$ref`s for {@link mergeAllOf}, one level deep: `$ref`s inside the definition stay. */
+export function refResolver(root: JsonSchema): (part: JsonSchema) => JsonSchema {
+  return (part) => {
+    let out = part;
+    const seen = new Set<string>();
+    while (typeof out.$ref === "string" && !seen.has(out.$ref)) {
+      const target = resolveRef(root, out.$ref);
+      if (!isObject(target)) break;
+      seen.add(out.$ref);
+      const { $ref: _, ...siblings } = out;
+      out = { ...target, ...siblings };
+    }
+    return out;
+  };
 }
 
 function makeNullable(prop: unknown): unknown {
   if (!isObject(prop)) return prop;
+  // `const` rules out null whatever `type` says, so it needs a branch of its own.
+  if (prop.const !== undefined && prop.const !== null) return { anyOf: [prop, { type: "null" }] };
   if (typeof prop.type === "string") {
     const out: JsonSchema = { ...prop, type: prop.type === "null" ? "null" : [prop.type, "null"] };
     if (Array.isArray(prop.enum) && !prop.enum.includes(null)) out.enum = [...prop.enum, null];
     return out;
   }
   if (Array.isArray(prop.type)) {
-    return prop.type.includes("null") ? prop : { ...prop, type: [...prop.type, "null"] };
+    const out: JsonSchema = prop.type.includes("null") ? { ...prop } : { ...prop, type: [...prop.type, "null"] };
+    if (Array.isArray(prop.enum) && !prop.enum.includes(null)) out.enum = [...prop.enum, null];
+    return out;
   }
   if (Array.isArray(prop.anyOf)) {
     return prop.anyOf.some((x) => isObject(x) && x.type === "null") ? prop : { ...prop, anyOf: [...prop.anyOf, { type: "null" }] };

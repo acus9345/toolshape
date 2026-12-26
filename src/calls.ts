@@ -3,7 +3,7 @@
  * in another (to replay a conversation), and wrapping your tool's result the way each provider wants it.
  */
 import { FORMATS, toTools, ToolShapeError, type Format } from "./index.js";
-import { inlineRefs, type JsonSchema } from "./schema.js";
+import { mergeAllOf, refResolver, type JsonSchema } from "./schema.js";
 
 /** A tool call in neutral form. */
 export interface ToolCall {
@@ -105,7 +105,7 @@ function schemasFor(options: ReadCallOptions): Map<string, JsonSchema> | undefin
 }
 
 function finish(call: ToolCall, options: ReadCallOptions, schemas: Map<string, JsonSchema> | undefined): ToolCall {
-  const name = options.renamed?.[call.name] ?? call.name;
+  const name = options.renamed && Object.hasOwn(options.renamed, call.name) ? options.renamed[call.name]! : call.name;
   const schema = schemas?.get(name);
   return { ...call, name, arguments: schema ? fromStrictArgs(call.arguments, schema) : call.arguments };
 }
@@ -116,57 +116,64 @@ function finish(call: ToolCall, options: ReadCallOptions, schemas: Map<string, J
  * original schema, this removes those `null`s again, at every depth. A `null` the original schema allows stays.
  */
 export function fromStrictArgs(args: Record<string, unknown>, originalSchema: JsonSchema): Record<string, unknown> {
-  const schema = inlineRefs(originalSchema, () => {});
-  return walk(args, schema) as Record<string, unknown>;
-}
+  const resolve = refResolver(originalSchema);
 
-function walk(value: unknown, schema: unknown): unknown {
-  if (!isObject(schema)) return value;
-  if (Array.isArray(value)) {
-    const items = Array.isArray(schema.items) ? undefined : schema.items;
-    return items === undefined ? value : value.map((v) => walk(v, items));
-  }
-  if (!isObject(value)) return value;
-  const branch = objectBranch(schema);
-  if (!branch) return value;
-  const props = isObject(branch.properties) ? branch.properties : {};
-  const required = new Set(Array.isArray(branch.required) ? (branch.required as string[]) : []);
-  const out: Record<string, unknown> = {};
-  for (const [key, v] of Object.entries(value)) {
-    if (v === null && !required.has(key) && key in props && !allowsNull(props[key])) continue;
-    out[key] = walk(v, props[key]);
-  }
-  return out;
-}
+  /** The plain schemas a value may follow: `$ref`s followed, `allOf` merged, one entry per `anyOf`/`oneOf` branch. */
+  const alternatives = (schema: unknown, depth = 0): JsonSchema[] => {
+    if (!isObject(schema) || depth > 20) return [];
+    let s = resolve(schema);
+    if (Array.isArray(s.allOf)) s = mergeAllOf(s, resolve).merged;
+    const { anyOf, oneOf, ...base } = s;
+    const branches = [...(Array.isArray(anyOf) ? anyOf : []), ...(Array.isArray(oneOf) ? oneOf : [])];
+    if (branches.length === 0) return [s];
+    return branches.flatMap((b) => alternatives(b, depth + 1)).map((b) => (isObject(base.properties) ? mergeAllOf({ allOf: [b, base] }).merged : b));
+  };
 
-/** The part of a schema that describes an object: itself, or the first object-like `anyOf`/`oneOf`/`allOf` branch. */
-function objectBranch(schema: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (isObject(schema.properties)) return schema;
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
-    const list = schema[key];
-    if (!Array.isArray(list)) continue;
-    for (const s of list) {
-      if (isObject(s)) {
-        const found = objectBranch(s);
-        if (found) return found;
-      }
+  const walk = (value: unknown, schema: unknown): unknown => {
+    if (Array.isArray(value)) {
+      const items = alternatives(schema).find((s) => isObject(s.items))?.items;
+      return items === undefined ? value : value.map((v) => walk(v, items));
     }
-  }
-  return undefined;
+    if (!isObject(value)) return value;
+    const branch = objectBranch(value, alternatives(schema));
+    if (!branch) return value;
+    const props = branch.properties as Record<string, unknown>;
+    const required = new Set(Array.isArray(branch.required) ? (branch.required as string[]) : []);
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (!Object.hasOwn(props, key)) out[key] = v;
+      else if (v !== null || required.has(key) || allowsNull(props[key])) out[key] = walk(v, props[key]);
+    }
+    return out;
+  };
+
+  const allowsNull = (schema: unknown): boolean => {
+    if (!isObject(schema)) return true;
+    return alternatives(schema).some((s) => {
+      if (s.const !== undefined) return s.const === null;
+      if (Array.isArray(s.enum)) return s.enum.includes(null) || s.nullable === true;
+      if (s.type === "null" || s.nullable === true) return true;
+      if (Array.isArray(s.type)) return s.type.includes("null");
+      // No type at all means anything goes, null included.
+      return s.type === undefined && !isObject(s.properties);
+    });
+  };
+
+  return walk(args, originalSchema) as Record<string, unknown>;
 }
 
-function allowsNull(schema: unknown): boolean {
-  if (!isObject(schema)) return true;
-  if (schema.type === "null" || schema.nullable === true || schema.const === null) return true;
-  if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
-  if (Array.isArray(schema.enum) && schema.enum.includes(null)) return true;
-  for (const key of ["anyOf", "oneOf"]) {
-    const list = schema[key];
-    if (Array.isArray(list) && list.some(allowsNull)) return true;
-  }
-  // No type at all means anything goes, null included.
-  return schema.type === undefined && schema.enum === undefined && schema.const === undefined && !isObject(schema.properties) &&
-    schema.anyOf === undefined && schema.oneOf === undefined && schema.allOf === undefined;
+/** The object schema `value` was written for: the one whose `const`s, `enum`s and property names fit, else the first. */
+function objectBranch(value: Record<string, unknown>, schemas: JsonSchema[]): JsonSchema | undefined {
+  const objects = schemas.filter((s) => isObject(s.properties));
+  const agrees = (s: JsonSchema) =>
+    Object.entries(s.properties as Record<string, unknown>).every(([key, p]) => {
+      const v = value[key];
+      if (!isObject(p) || v === undefined || v === null) return true;
+      if (p.const !== undefined) return p.const === v;
+      return !Array.isArray(p.enum) || p.enum.includes(v);
+    });
+  const knowsKeys = (s: JsonSchema) => Object.keys(value).every((key) => Object.hasOwn(s.properties as object, key));
+  return objects.find((s) => agrees(s) && knowsKeys(s)) ?? objects.find(agrees) ?? objects[0];
 }
 
 // --- writing -------------------------------------------------------------------

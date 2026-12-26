@@ -126,6 +126,69 @@ describe("Gemini schema conversion", () => {
     assert.ok(warnings.some((w) => /recursive \$ref/.test(w)));
   });
 
+  it("resolves percent-encoded refs, refs through arrays and refs to the root", () => {
+    const run = (schema: object) => {
+      const warnings: string[] = [];
+      const out = toGemini({ name: "t", input_schema: { type: "object", ...schema } }, { onWarning: (w) => warnings.push(w) });
+      return { props: out.parameters?.properties as Record<string, unknown>, warnings };
+    };
+    const encoded = run({ properties: { a: { $ref: "#/definitions/Partial%3CFoo%3E" } }, definitions: { "Partial<Foo>": { type: "string" } } });
+    assert.deepEqual(encoded, { props: { a: { type: "string" } }, warnings: [] });
+    const literal = run({ properties: { a: { $ref: "#/$defs/100%25" }, b: { $ref: "#/$defs/50%" } }, $defs: { "100%": { type: "string" }, "50%": { type: "integer" } } });
+    assert.deepEqual(literal.props, { a: { type: "string" }, b: { type: "integer" } });
+    // zod-to-json-schema points repeated schemas at their first use.
+    const indexed = run({ properties: { a: { anyOf: [{ type: "string", maxLength: 3 }, { type: "null" }] }, b: { $ref: "#/properties/a/anyOf/0" } } });
+    assert.deepEqual(indexed, { props: { a: { type: "string", maxLength: 3, nullable: true }, b: { type: "string", maxLength: 3 } }, warnings: [] });
+    const root = run({ properties: { name: { type: "string" }, child: { $ref: "#" } } });
+    assert.deepEqual(root.props.child, { type: "object", properties: { name: { type: "string" }, child: { type: "object" } } });
+  });
+
+  it("merges allOf without losing nested parts or other keywords", () => {
+    const base = { type: "object", properties: { id: { type: "string" } }, required: ["id"] };
+    const middle = { allOf: [base, { type: "object", properties: { size: { type: "integer" } } }] };
+    assert.deepEqual(gem({ allOf: [middle, { properties: { name: { type: "string" } } }] }), {
+      x: { type: "object", properties: { id: { type: "string" }, size: { type: "integer" }, name: { type: "string" } }, required: ["id"] },
+      warnings: [],
+    });
+    assert.deepEqual(gem({ allOf: [{ anyOf: [{ type: "string" }, { type: "integer" }] }], description: "Id" }), {
+      x: { anyOf: [{ type: "string" }, { type: "integer" }], description: "Id" },
+      warnings: [],
+    });
+    assert.deepEqual(gem({ allOf: [{ enum: ["a", "b"] }] }).x, { type: "string", enum: ["a", "b"], format: "enum" });
+    assert.deepEqual(gem({ type: "string", allOf: [{ pattern: "^a" }, { minLength: 2 }] }).x, { type: "string", pattern: "^a", minLength: 2 });
+    const clash = gem({ allOf: [{ type: "string" }, { type: "integer" }] });
+    assert.deepEqual(clash.x, { type: "string" });
+    assert.ok(clash.warnings.some((w) => /allOf parts disagree on type/.test(w)));
+  });
+
+  it("keeps the arguments of a tool whose root schema uses allOf, and warns about a root map", () => {
+    const tool = { name: "t", input_schema: { type: "object", allOf: [{ type: "object", properties: { q: { type: "string" } } }] } };
+    assert.deepEqual(toGemini(tool).parameters, { type: "object", properties: { q: { type: "string" } } });
+    const warnings: string[] = [];
+    const map = toGemini({ name: "t", input_schema: { type: "object", additionalProperties: { type: "string" } } }, { onWarning: (w) => warnings.push(w) });
+    assert.deepEqual(map, { name: "t" });
+    assert.match(warnings.join(), /additionalProperties with a schema/);
+  });
+
+  it("keeps the field's own description on an optional nested type", () => {
+    const address = { type: "object", description: "A postal address", properties: { street: { type: "string" } } };
+    assert.deepEqual(gem({ anyOf: [address, { type: "null" }], description: "Where to ship" }).x, {
+      type: "object",
+      properties: { street: { type: "string" } },
+      description: "Where to ship",
+      nullable: true,
+    });
+    assert.equal((gem({ anyOf: [address, { type: "null" }] }).x as { description: string }).description, "A postal address");
+  });
+
+  it("puts items into the array branch of a type union", () => {
+    assert.deepEqual(gem({ type: ["string", "array", "null"], items: { type: "string", format: "uri" }, description: "One or more" }).x, {
+      anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+      description: "One or more",
+      nullable: true,
+    });
+  });
+
   it("drops what Gemini rejects, with warnings", () => {
     const { x, warnings } = gem({
       type: "object",
@@ -155,6 +218,13 @@ describe("Gemini schema conversion", () => {
       name: "ping",
       description: "Ping",
     });
+  });
+
+  it("lets a nullable Gemini enum be null in JSON Schema", () => {
+    const source = { type: ["string", "null"], enum: ["c", "f", null] };
+    const { x } = gem(source);
+    assert.deepEqual(x, { type: "string", enum: ["c", "f"], format: "enum", nullable: true });
+    assert.deepEqual(fromGeminiSchema(x), source);
   });
 
   it("reads Gemini schemas back to JSON Schema", () => {
@@ -196,6 +266,32 @@ describe("OpenAI strict mode", () => {
     assert.equal((schema.$defs as any).x.additionalProperties, false);
   });
 
+  it("lets optional const and enum properties be null", () => {
+    const schema = toStrictSchema({ type: "object", properties: { kind: { type: "string", const: "x" }, unit: { type: ["string", "null"], enum: ["c"] } } }, () => {});
+    assert.deepEqual(schema.properties, {
+      kind: { anyOf: [{ type: "string", const: "x" }, { type: "null" }] },
+      unit: { type: ["string", "null"], enum: ["c", null] },
+    });
+  });
+
+  it("merges allOf, whose closed parts would reject each other", () => {
+    const schema = toStrictSchema(
+      {
+        type: "object",
+        properties: { x: { allOf: [{ $ref: "#/$defs/base" }, { type: "object", properties: { b: { type: "string" } }, required: ["b"] }] } },
+        required: ["x"],
+        $defs: { base: { type: "object", properties: { a: { type: "string" } }, required: ["a"] } },
+      },
+      () => {},
+    );
+    assert.deepEqual((schema.properties as any).x, {
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+      required: ["a", "b"],
+      additionalProperties: false,
+    });
+  });
+
   it("Responses tools default to strict: false", () => {
     assert.equal(toOpenAIResponses(anthropic).strict, false);
     assert.equal(toOpenAIResponses(anthropic, { strict: true }).parameters.additionalProperties, false);
@@ -232,6 +328,8 @@ describe("names and lists", () => {
 
   it("fills in missing parameters and rejects non-object ones", () => {
     assert.deepEqual(toAnthropic({ name: "noop", description: "No args" }).input_schema, { type: "object", properties: {} });
+    // Many MCP servers send this for tools without arguments; OpenAI rejects it without "properties".
+    assert.deepEqual(toOpenAI({ name: "noop", inputSchema: { type: "object" } }).function.parameters, { type: "object", properties: {} });
     assert.throws(() => toAnthropic({ name: "x", input_schema: { type: "string" } }), /must be an object schema/);
   });
 

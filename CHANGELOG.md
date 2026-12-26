@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `$ref`s that are percent-encoded (`#/definitions/Partial%3CFoo%3E`), go through an array (`#/properties/a/anyOf/0`, as zod-to-json-schema writes them) or point to the root (`#`) are resolved instead of becoming an empty schema.
+- `allOf` keeps the properties of nested `allOf` parts and keywords such as `anyOf`, `enum` and `pattern`, which were dropped without a warning. A tool whose root schema is an `allOf` keeps its arguments for Gemini.
+- For Gemini, an optional nested type keeps the field's own description, `type: ["string", "array"]` puts `items` into the array branch, and a root schema that is a free-form map is dropped with a warning instead of silently.
+- Reading a nullable Gemini enum adds `null` to the enum, so null stays allowed.
+- OpenAI strict mode lets optional `const` properties be null, and merges `allOf` instead of closing each part, which made the schema impossible to satisfy.
+- `{ "type": "object" }` without `properties`, which many MCP servers send for tools without arguments, gets `properties: {}` as documented; OpenAI rejects it otherwise.
+- `fromStrictArgs()` removes forced `null`s in the matching union branch, nullable lists, all `allOf` parts and every level of recursive schemas.
+
 ## [0.2.0] - 2026-10-19
 
 ### Added
