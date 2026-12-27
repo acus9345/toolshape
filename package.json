@@ -1,6 +1,6 @@
 {
   "name": "toolshape",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Convert LLM tool definitions, tool calls and tool results between OpenAI, Anthropic, Gemini and MCP formats, including the JSON Schema fixes each one needs (strict mode, Gemini's schema subset, tool names). Zero dependencies.",
   "keywords": [
     "llm",
